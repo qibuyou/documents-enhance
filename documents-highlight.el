@@ -1,0 +1,305 @@
+;;; documents-highlight.el --- Highlight notes in PDFs  -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+
+;; Highlight the text selected with the pointer or with documents-caret.el,
+;; as a highlight annotation in the PDF itself, which other readers show
+;; too.  `a h' highlights (with C-u, with a note), `a e' edits a highlight's
+;; note, `a d' removes it, `a l' goes to one.
+;;
+;;   (add-to-list 'load-path "/path/to/this/directory")
+;;   (with-eval-after-load 'documents (require 'documents-highlight))
+;;
+;; In `documents-night-mode' the page is inverted, highlights with it, so
+;; each is tinted again with `documents-highlight-night'.
+;;
+;; Romacs's engine only reads, so documents-highlight.py, kept beside this
+;; file, writes: it needs Python with PyMuPDF (pip install pymupdf).  This
+;; changes the PDF, by appending to it.  Romacs knows a document by its
+;; contents, so its place and notes are moved to what it is afterwards.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'documents)
+
+(declare-function documents-cancel "documents" ())
+(declare-function documents-goto-page "documents" (page &optional y center))
+(declare-function documents-query "documents" (query))
+(declare-function documents--identify "documents" ())
+(declare-function documents--leave "documents" ())
+(declare-function documents--open "documents" ())
+(declare-function documents--paint-marks "documents" ())
+(declare-function romacs-document--marks "prims/document.rs" (id marks))
+(declare-function documents-store-identity "documents-store" (file))
+(declare-function documents-store-notes "documents-store" (id))
+(declare-function documents-store--move "documents-store" (old id))
+(defvar documents--password)
+(defvar documents--page)
+(defvar documents--top)
+(defvar documents--pending)
+(defvar documents--selection)
+(defvar documents--identity)
+(defvar documents--notes)
+(defvar documents-night-mode)
+;; documents-caret.el's, when it is loaded.
+(defvar documents-caret--pos)
+(defvar documents-caret--areas)
+(defvar documents-caret--text)
+(defvar documents-caret--quotes)
+(declare-function documents-caret--center "documents-caret" (pos))
+
+(defcustom documents-highlight-python "python3"
+  "The Python that has PyMuPDF."
+  :type 'string :group 'documents)
+
+(defcustom documents-highlight-color "#ffd933"
+  "The colour of new highlights, as #RRGGBB."
+  :type 'string :group 'documents)
+
+(defface documents-highlight-night '((t :background "#ffd933"))
+  "The tint over a highlight in night mode." :group 'documents)
+
+(defcustom documents-highlight-night-opacity 0.4
+  "How strong the night mode's tint is, from 0 to 1.
+Higher is brighter, and the text on it harder to read."
+  :type 'number :group 'documents)
+
+(defvar-local documents-highlight--cache nil
+  "The file's highlights as last read: (MODIFICATION-TIME . LIST).")
+
+(defconst documents-highlight--script
+  (expand-file-name "documents-highlight.py"
+                    (file-name-directory (or load-file-name buffer-file-name)))
+  "The program that writes highlights.")
+
+;;;; The file
+
+(defun documents-highlight--call (op &rest fields)
+  "Ask the script for OP with FIELDS, a plist, on this document: its answer."
+  (unless (file-exists-p documents-highlight--script)
+    (user-error "Missing %s" documents-highlight--script))
+  (let ((request (json-serialize (append (list :op op :file (expand-file-name buffer-file-name))
+                                         (and documents--password (list :password documents--password))
+                                         fields)))
+        (coding-system-for-read 'utf-8)
+        (coding-system-for-write 'utf-8))
+    (with-temp-buffer
+      (let* ((status (call-process-region request nil documents-highlight-python nil t nil
+                                          documents-highlight--script))
+             (answer (progn (goto-char (point-min))
+                            (and (eql status 0)
+                                 (ignore-errors (json-parse-buffer :object-type 'plist :array-type 'list))))))
+        (unless answer
+          (user-error "documents-highlight.py failed (is PyMuPDF installed?): %s" (string-trim (buffer-string))))
+        (when (plist-get answer :error)
+          (user-error "%s" (plist-get answer :error)))
+        answer))))
+
+(defun documents-highlight--write (op &rest fields)
+  "Change the file by OP with FIELDS, and show it as it is then."
+  (unless (file-writable-p buffer-file-name)
+    (user-error "The file cannot be written"))
+  (documents--identify)
+  (documents--leave)
+  (let ((old documents--identity))
+    (apply #'documents-highlight--call op fields)
+    ;; The same document with other contents: keep its place and notes.
+    (setq documents--identity (documents-store-identity buffer-file-name))
+    (unless (equal old documents--identity)
+      (documents-store--move old documents--identity))
+    (setq documents--notes (documents-store-notes documents--identity)))
+  (set-visited-file-modtime)
+  ;; A new view reads the file again; the pages and the caret stay.
+  (setq documents--pending (cons documents--page documents--top))
+  (documents--open))
+
+(defun documents-highlight--list ()
+  "The file's highlights, each (:page :id :rects :contents)."
+  (plist-get (documents-highlight--call "list") :highlights))
+
+;;;; The selection
+
+(defun documents-highlight--quote (page rects)
+  "The text of PAGE from the start of RECTS' first box to the end of the last."
+  (pcase-let ((`(,x0 ,y0 ,_ ,y1) (car rects))
+              (`(,_ ,v0 ,u1 ,v1) (car (last rects))))
+    (plist-get (documents-query (list 'select page (+ x0 0.05) (/ (+ y0 y1) 2.0)
+                                      (- u1 0.05) (/ (+ v0 v1) 2.0)))
+               :text)))
+
+(defun documents-highlight--selection ()
+  "The selected passages, one for each page: (PAGE QUOTE RECTS)."
+  (let ((text (plist-get documents--selection :text)))
+    (cond
+     ((null text) nil)
+     ;; The caret's selection may go over pages; `documents--selection'
+     ;; has the first only.  The pointer's replaces it.
+     ((and (bound-and-true-p documents-caret--areas) (eq text documents-caret--text))
+      (cl-loop for page in (delete-dups (mapcar #'car documents-caret--areas))
+               for rects = (cl-loop for (p rect) in documents-caret--areas
+                                    when (= p page) collect rect)
+               collect (list page
+                             (or (alist-get page (bound-and-true-p documents-caret--quotes))
+                                 (documents-highlight--quote page rects))
+                             rects)))
+     (t (list (list (plist-get documents--selection :page) text
+                    (plist-get documents--selection :rects)))))))
+
+;;;; Which highlight
+
+(defun documents-highlight--overlap-p (a b)
+  "Whether the boxes A and B share some area."
+  (pcase-let ((`(,a0 ,a1 ,a2 ,a3) a) (`(,b0 ,b1 ,b2 ,b3) b))
+    (and (< a0 b2) (< b0 a2) (< a1 b3) (< b1 a3))))
+
+(defun documents-highlight--touching (all page rects)
+  "The highlights among ALL on PAGE that share some area with RECTS."
+  (cl-remove-if-not
+   (lambda (one)
+     (and (= (plist-get one :page) page)
+          (cl-some (lambda (area)
+                     (cl-some (lambda (rect) (documents-highlight--overlap-p area rect)) rects))
+                   (plist-get one :rects))))
+   all))
+
+(defun documents-highlight--describe (one)
+  "ONE highlight as a line to choose it by."
+  (format "p. %d  %s  #%d" (plist-get one :page)
+          (truncate-string-to-width (string-replace "\n" " " (plist-get one :contents)) 70 nil nil t)
+          (plist-get one :id)))
+
+(defun documents-highlight--choose (prompt all)
+  "One of ALL the highlights, read with PROMPT."
+  (unless all (user-error "No highlight there"))
+  (let ((choices (mapcar (lambda (one) (cons (documents-highlight--describe one) one)) all)))
+    (cdr (assoc (completing-read prompt choices nil t) choices))))
+
+(defun documents-highlight--targets ()
+  "The highlights meant: the selection's, else the caret's, else nil."
+  (let ((passages (documents-highlight--selection))
+        (all (documents-highlight--list)))
+    (cond
+     (passages (cl-loop for (page _ rects) in passages
+                        append (documents-highlight--touching all page rects)))
+     ((bound-and-true-p documents-caret--pos)
+      (pcase-let ((`(,x ,y) (documents-caret--center documents-caret--pos)))
+        (documents-highlight--touching all (car documents-caret--pos)
+                                       (list (list x y (+ x 0.1) (+ y 0.1)))))))))
+
+(defun documents-highlight--one (prompt)
+  "One highlight: at the selection or the caret, else one of the page's."
+  (let ((there (documents-highlight--targets)))
+    (cond ((null (cdr there))
+           (or (car there)
+               (documents-highlight--choose
+                prompt (cl-remove-if-not (lambda (one) (= (plist-get one :page) documents--page))
+                                         (documents-highlight--list)))))
+          (t (documents-highlight--choose prompt there)))))
+
+;;;; Night mode
+
+(defun documents-highlight--cached ()
+  "The file's highlights, read again only when the file has changed."
+  (let ((time (file-attribute-modification-time (file-attributes buffer-file-name))))
+    (unless (equal time (car documents-highlight--cache))
+      ;; Painting must go on without them: not a PDF, or no PyMuPDF.
+      (setq documents-highlight--cache
+            (cons time (with-demoted-errors "Highlights not read: %S"
+                         (documents-highlight--list))))))
+  (cdr documents-highlight--cache))
+
+(defun documents-highlight--paint (paint)
+  "Call PAINT, `documents--paint-marks', tinting highlights in night mode."
+  (if (not (and (bound-and-true-p documents-night-mode) buffer-file-name))
+      (funcall paint)
+    (let* ((color (append (or (color-name-to-rgb (face-background 'documents-highlight-night nil t))
+                              '(1.0 0.85 0.2))
+                          (list documents-highlight-night-opacity)))
+           (tints (cl-loop for one in (documents-highlight--cached)
+                           append (cl-loop for rect in (plist-get one :rects)
+                                           collect (list (plist-get one :page) rect color))))
+           (send (symbol-function 'romacs-document--marks)))
+      (cl-letf (((symbol-function 'romacs-document--marks)
+                 ;; Beneath the search's marks and the caret.
+                 (lambda (id marks) (funcall send id (append tints marks)))))
+        (funcall paint)))))
+
+(defun documents-highlight--repaint ()
+  "Draw this document's marks again, as night mode goes on or off."
+  (when (derived-mode-p 'documents-mode)
+    (documents--paint-marks)))
+
+;;;; Commands
+
+;;;###autoload
+(defun documents-highlight (&optional note)
+  "Highlight the selected text in the PDF.
+Its contents are NOTE, asked for with a prefix argument, else the text."
+  (interactive (list (and current-prefix-arg (read-string "Note: "))) documents-mode)
+  (let ((passages (or (documents-highlight--selection)
+                      (user-error "Select text first: drag, or c then v"))))
+    (documents-highlight--write
+     "add"
+     :color (vconcat (mapcar (lambda (start)
+                               (/ (string-to-number (substring documents-highlight-color start (+ start 2)) 16)
+                                  255.0))
+                             '(1 3 5)))
+     :author (or user-full-name "")
+     :passages (vconcat (cl-loop for (page quote rects) in passages
+                                 collect (list :page page
+                                               :contents (if (or (null note) (string-empty-p note)) quote note)
+                                               :rects (vconcat (mapcar #'vconcat rects))))))
+    (documents-cancel)
+    (message "Highlighted")))
+
+;;;###autoload
+(defun documents-highlight-delete ()
+  "Remove highlights from the PDF: the selection's, else one."
+  (interactive nil documents-mode)
+  (let* ((selected (and (documents-highlight--selection) (documents-highlight--targets)))
+         (targets (or selected (list (documents-highlight--one "Remove highlight: ")))))
+    (documents-highlight--write
+     "delete" :targets (vconcat (mapcar (lambda (one)
+                                          (list :page (plist-get one :page) :id (plist-get one :id)))
+                                        targets)))
+    (documents-cancel)
+    (message "Removed %d highlight%s" (length targets) (if (cdr targets) "s" ""))))
+
+;;;###autoload
+(defun documents-highlight-edit ()
+  "Change the note of a highlight."
+  (interactive nil documents-mode)
+  (let* ((one (documents-highlight--one "Edit highlight: "))
+         (contents (read-string "Note: " (plist-get one :contents))))
+    (documents-highlight--write "edit" :page (plist-get one :page) :id (plist-get one :id)
+                                :contents contents)
+    (documents-cancel)
+    (message "Note saved")))
+
+;;;###autoload
+(defun documents-highlight-goto ()
+  "Choose one of the PDF's highlights and go to it."
+  (interactive nil documents-mode)
+  (let ((one (documents-highlight--choose "Highlight: " (documents-highlight--list))))
+    (documents-goto-page (plist-get one :page) (nth 1 (car (plist-get one :rects))) t)))
+
+(defun documents-highlight-unload-function ()
+  "Take the keys back."
+  (advice-remove 'documents--paint-marks #'documents-highlight--paint)
+  (remove-hook 'documents-night-mode-hook #'documents-highlight--repaint)
+  (keymap-unset documents-mode-map "a" t)
+  nil)
+
+(keymap-set documents-mode-map "a h" #'documents-highlight)
+(keymap-set documents-mode-map "a e" #'documents-highlight-edit)
+(keymap-set documents-mode-map "a d" #'documents-highlight-delete)
+(keymap-set documents-mode-map "a l" #'documents-highlight-goto)
+
+(advice-add 'documents--paint-marks :around #'documents-highlight--paint)
+(add-hook 'documents-night-mode-hook #'documents-highlight--repaint)
+
+(provide 'documents-highlight)
+;;; documents-highlight.el ends here
