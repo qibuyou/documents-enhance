@@ -496,6 +496,121 @@ that line with the quoted lines above it, or nil when there are none."
         (documents-backlink-refresh))
       (message "%s" (or done "已取消")))))
 
+;;;; The preview
+
+(defcustom documents-backlink-preview t
+  "Whether `a l' shows the passage beside the list.
+It needs `romacs-complete-mode'."
+  :type 'boolean :group 'documents)
+
+(defcustom documents-backlink-preview-size '(60 . 16)
+  "The preview's largest size, (COLUMNS . LINES)."
+  :type '(cons integer integer) :group 'documents)
+
+(defvar-local documents-backlink--previewing nil
+  "In the list's minibuffer: (DOCUMENT CHOICES).")
+(defvar-local documents-backlink--shown nil "The entry last drawn.")
+
+(declare-function documents-query "documents" (query))
+(declare-function romacs-complete--candidate "romacs-complete" (&optional hl))
+(declare-function romacs-complete--preview-draw "romacs-complete" (image placement))
+(defvar romacs-complete--layer)
+(defvar romacs-complete--preview-state)
+
+(defun documents-backlink--dark-p (document)
+  "Whether DOCUMENT's pages are shown inverted."
+  (with-current-buffer document
+    (if (boundp 'documents-night-mode)
+        ;; documents-night-mode.el takes `i' over, so it knows best.
+        (symbol-value 'documents-night-mode)
+      (or (bound-and-true-p documents--inverted) (bound-and-true-p documents-invert)))))
+
+(defconst documents-backlink--dark-filter
+  (concat "<filter id=\"dark\" color-interpolation-filters=\"sRGB\">"
+          "<feColorMatrix type=\"matrix\" values=\""
+          "0.574 -1.430 -0.144 0 1 "
+          "-0.426 -0.430 -0.144 0 1 "
+          "-0.426 -1.430 0.856 0 1 "
+          "0 0 0 1 0\"/></filter>")
+  "Lightness inverted and hues kept, near what Romacs does to a page.
+It is an inversion followed by a half turn of the hues.")
+
+(defun documents-backlink--picture (document page rects width height)
+  "An image of DOCUMENT's PAGE around RECTS, the passage tinted.
+It fits WIDTH by HEIGHT pixels."
+  (let ((file (make-temp-file "documents-backlink-" nil ".png")))
+    (unwind-protect
+        (let* ((crop (list 0.0 (max 0.0 (- (apply #'min (mapcar #'cadr rects)) 50))
+                           ;; Clipped to the page, so this is all of its width.
+                           100000.0 (+ (apply #'max (mapcar (lambda (r) (nth 3 r)) rects)) 50)))
+               (info (with-current-buffer document
+                       (documents-query (list 'picture page width file crop))))
+               (wide (plist-get info :width))
+               (high (plist-get info :height)))
+          (pcase-let* ((`(,left ,top ,right ,_) (plist-get info :area))
+                       (scale (/ wide (float (- right left)))))
+            (create-image
+             (concat
+              (format "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"%d\" height=\"%d\">" wide high)
+              (if (documents-backlink--dark-p document) documents-backlink--dark-filter "")
+              (format "<image width=\"%d\" height=\"%d\"%s xlink:href=\"data:image/png;base64,%s\"/>"
+                      wide high
+                      (if (documents-backlink--dark-p document) " filter=\"url(#dark)\"" "")
+                      (with-temp-buffer
+                        (set-buffer-multibyte nil)
+                        (insert-file-contents-literally file)
+                        (base64-encode-string (buffer-string) t)))
+              (mapconcat (pcase-lambda (`(,x0 ,y0 ,x1 ,y1))
+                           (format "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"#ff8c00\" fill-opacity=\"0.35\"/>"
+                                   (* scale (- x0 left)) (* scale (- y0 top))
+                                   (* scale (- x1 x0)) (* scale (- y1 y0))))
+                         rects "")
+              "</svg>")
+             'svg t :scale 1 :max-width width :max-height height)))
+      (delete-file file))))
+
+(defun documents-backlink--placement (panel)
+  "The preview's (ANCHOR COLUMNS LINES), beside PANEL or else below it."
+  (let* ((root (frame-parent panel))
+         (cw (frame-char-width root))
+         (ch (frame-char-height root))
+         (at (frame-position panel))
+         (beside (+ (car at) (frame-pixel-width panel) 12))
+         (side (>= (/ (- (frame-native-width root) beside 24) cw) 40))
+         (left (if side beside (car at)))
+         (top (if side (cdr at) (+ (cdr at) (frame-pixel-height panel) 12)))
+         (columns (min (car documents-backlink-preview-size)
+                       (/ (- (frame-native-width root) left 24) cw)))
+         (lines (min (cdr documents-backlink-preview-size)
+                     (/ (- (frame-native-height root) top 24) ch))))
+    (when (and (>= columns 16) (>= lines 4))
+      (list (cons left top) columns lines))))
+
+(defun documents-backlink--preview (other &rest args)
+  "In the list's minibuffer, draw the current passage; else call OTHER.
+For `romacs-complete--preview', called with ARGS."
+  (if (not documents-backlink--previewing)
+      (apply other args)
+    (with-demoted-errors "Preview: %S"
+      (pcase-let* ((`(,document ,choices) documents-backlink--previewing)
+                   (entry (cdr (assoc (romacs-complete--candidate) choices)))
+                   (panel romacs-complete--layer)
+                   (placement (and entry panel (documents-backlink--placement panel))))
+        (when (and placement (not (eq entry documents-backlink--shown)))
+          (setq documents-backlink--shown entry)
+          (let ((root (frame-parent panel)))
+            (romacs-complete--preview-draw
+             (documents-backlink--picture
+              document (plist-get entry :page) (plist-get entry :rects)
+              (* (1- (nth 1 placement)) (frame-char-width root))
+              (* (nth 2 placement) (frame-char-height root)))
+             placement))
+          ;; So that leaving the minibuffer takes the card down.
+          (setq romacs-complete--preview-state t))))))
+
+(with-eval-after-load 'romacs-complete
+  (advice-add 'romacs-complete--preview :around #'documents-backlink--preview))
+
 ;;;; The list
 
 (defun documents-backlink--quote (areas)
@@ -509,9 +624,10 @@ that line with the quoted lines above it, or nil when there are none."
                                           (- u1 0.05) (/ (+ v0 v1) 2.0)))
                    :text)))))
 
-(defun documents-backlink--entry (page y tag text areas)
-  "A line of the list: PAGE, TAG and TEXT, going Y down, colouring AREAS."
-  (list :page page :y y :areas areas
+(defun documents-backlink--entry (page y tag text areas rects)
+  "A line of the list: PAGE, TAG and TEXT, going Y down, colouring AREAS.
+RECTS are the passage's on PAGE, for the preview."
+  (list :page page :y y :areas areas :rects rects
         :name (format "p.%-4d %s  %s" page tag
                       (truncate-string-to-width
                        (string-trim (replace-regexp-in-string "[ \t\n]+" " " (or text "")))
@@ -527,7 +643,7 @@ that line with the quoted lines above it, or nil when there are none."
                             (documents-highlight--list))
                collect (documents-backlink--entry
                         (plist-get one :page) (nth 1 (car (plist-get one :rects)))
-                        "高亮" (plist-get one :contents) nil)))
+                        "高亮" (plist-get one :contents) nil (plist-get one :rects))))
     (cl-loop for areas in (documents-backlink--passages)
              for (page rect) = (car areas)
              for key = (documents-backlink--key (car areas))
@@ -541,7 +657,8 @@ that line with the quoted lines above it, or nil when there are none."
                           (format "反向 ← %s" (file-name-base (plist-get link :note)))
                         "反向（未贴进笔记）")
                       (or (documents-backlink--quote areas) (plist-get link :text))
-                      areas)))
+                      areas
+                      (cl-loop for (p r) in areas when (= p page) collect r))))
    (lambda (a b)
      (if (= (plist-get a :page) (plist-get b :page))
          (< (plist-get a :y) (plist-get b :y))
@@ -561,7 +678,14 @@ that line with the quoted lines above it, or nil when there are none."
                       '(metadata (display-sort-function . identity)
                                  (cycle-sort-function . identity))
                     (complete-with-action action choices string predicate))))
-         (entry (cdr (assoc (completing-read "Highlight: " table nil t) choices))))
+         (document (current-buffer))
+         (entry (cdr (assoc (minibuffer-with-setup-hook
+                                (:append (lambda ()
+                                           (when documents-backlink-preview
+                                             (setq documents-backlink--previewing
+                                                   (list document choices)))))
+                              (completing-read "Highlight: " table nil t))
+                            choices))))
     (setq documents-backlink--current (plist-get entry :areas))
     (documents--paint-marks)
     (documents-goto-page (plist-get entry :page) (plist-get entry :y) t)))
