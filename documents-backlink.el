@@ -18,6 +18,8 @@
 ;;   a d   delete a highlight or a backlink, after asking
 ;;   a l   list highlights and backlinks (marked 反向), and go to one
 ;;   a r   read the notes again
+;;   f     also labels backlinks: shows the note at one (arrows scroll), o opens
+;;   C-s   search; C-t in the prompt, or alone, lists every match with a preview
 ;; Following such a link in Markdown opens the PDF and marks the passage
 ;; (C-g drops the mark).
 
@@ -30,6 +32,19 @@
 (declare-function documents-goto-page "documents" (page &optional y center))
 (declare-function documents--paint-marks "documents" ())
 (declare-function documents-cancel "documents" ())
+(declare-function documents-query "documents" (query))
+(declare-function documents-search "documents-search" (text))
+(declare-function documents--follow "documents" (link))
+(declare-function documents-flash--links "documents-flash" (spans))
+(declare-function documents-flash--draw "documents-flash" (page x y label unit))
+(declare-function documents-flash--label-size "documents-flash" (label))
+(defvar documents-flash-dot)
+(defvar documents-flash--scale)
+(declare-function documents-flash--highlights "documents-flash" (spans))
+(declare-function romacs-layer-show "romacs-layer" (buffer &rest args))
+(declare-function romacs-layer-hide "romacs-layer" (buffer))
+(defvar documents--pages)
+(defvar documents--sought)
 (declare-function documents-highlight--list "documents-highlight" ())
 (declare-function documents-highlight--write "documents-highlight" (op &rest fields))
 (declare-function documents-highlight--selection "documents-highlight" ())
@@ -511,7 +526,6 @@ It needs `romacs-complete-mode'."
   "In the list's minibuffer: (DOCUMENT CHOICES).")
 (defvar-local documents-backlink--shown nil "The entry last drawn.")
 
-(declare-function documents-query "documents" (query))
 (declare-function romacs-complete--candidate "romacs-complete" (&optional hl))
 (declare-function romacs-complete--preview-draw "romacs-complete" (image placement))
 (defvar romacs-complete--layer)
@@ -668,8 +682,16 @@ RECTS are the passage's on PAGE, for the preview."
   "Choose a highlight or a backlinked passage, and go to it."
   (interactive nil documents-mode)
   (setq documents-backlink--links 'unread)
-  (let* ((choices (cl-loop for entry in (or (documents-backlink--entries)
-                                            (user-error "No highlight or backlink"))
+  (let ((entry (documents-backlink--choose-passage
+                "Highlight: " (or (documents-backlink--entries)
+                                  (user-error "No highlight or backlink")))))
+    (setq documents-backlink--current (plist-get entry :areas))
+    (documents--paint-marks)
+    (documents-goto-page (plist-get entry :page) (plist-get entry :y) t)))
+
+(defun documents-backlink--choose-passage (prompt entries)
+  "One of ENTRIES, each (:name :page :rects), read after PROMPT, with preview."
+  (let* ((choices (cl-loop for entry in entries
                            for n from 1
                            collect (cons (format "%s  #%d" (plist-get entry :name) n) entry)))
          ;; Keep the reading order.
@@ -678,17 +700,211 @@ RECTS are the passage's on PAGE, for the preview."
                       '(metadata (display-sort-function . identity)
                                  (cycle-sort-function . identity))
                     (complete-with-action action choices string predicate))))
-         (document (current-buffer))
-         (entry (cdr (assoc (minibuffer-with-setup-hook
-                                (:append (lambda ()
-                                           (when documents-backlink-preview
-                                             (setq documents-backlink--previewing
-                                                   (list document choices)))))
-                              (completing-read "Highlight: " table nil t))
-                            choices))))
-    (setq documents-backlink--current (plist-get entry :areas))
-    (documents--paint-marks)
-    (documents-goto-page (plist-get entry :page) (plist-get entry :y) t)))
+         (document (current-buffer)))
+    (cdr (assoc (minibuffer-with-setup-hook
+                    (:append (lambda ()
+                               (when documents-backlink-preview
+                                 (setq documents-backlink--previewing (list document choices)))))
+                  (completing-read prompt table nil t))
+                choices))))
+
+;;;; Searching
+
+(defconst documents-backlink--most-hits 500 "The most matches one list holds.")
+
+(defun documents-backlink--hits (text)
+  "Every match of TEXT in the document, each (PAGE RECT), up to a limit."
+  (let ((first 1) (found nil) (count 0))
+    (while (and (<= first documents--pages) (< count documents-backlink--most-hits))
+      (let ((hits (documents-query (list 'search first (min documents--pages (+ first 63)) text))))
+        (setq found (nconc found (copy-sequence hits))
+              count (+ count (length hits))
+              first (+ first 64))))
+    (seq-take found documents-backlink--most-hits)))
+
+(defun documents-backlink--line-at (lines rect)
+  "The text of the one of LINES, each (TEXT BOX), that RECT is on."
+  (let ((middle (/ (+ (nth 1 rect) (nth 3 rect)) 2.0)))
+    (car (cl-find-if (pcase-lambda (`(,_ (,x0 ,y0 ,x1 ,y1)))
+                       (and (<= y0 middle y1) (< (nth 0 rect) x1) (> (nth 2 rect) x0)))
+                     lines))))
+
+(defun documents-backlink-search-list (text)
+  "List every match of TEXT with its page shown beside, and go to one."
+  (interactive (list (read-string (format-prompt "Search all" documents--sought) nil nil documents--sought))
+               documents-mode)
+  (when (string-empty-p text) (user-error "Nothing to search for"))
+  (setq documents--sought text)
+  (message "Searching...")
+  (let* ((cache (make-hash-table))
+         (entries (cl-loop for (page rect) in (or (documents-backlink--hits text)
+                                                  (user-error "No %s" text))
+                           for lines = (or (gethash page cache)
+                                           (puthash page (plist-get (documents-query (list 'words page)) :lines)
+                                                    cache))
+                           collect (list :page page :rects (list rect)
+                                         :name (format "p.%-4d %s" page
+                                                       (or (documents-backlink--line-at lines rect) text)))))
+         (entry (documents-backlink--choose-passage (format "%s (%d): " text (length entries)) entries)))
+    (documents-mark (list (list (plist-get entry :page) (car (plist-get entry :rects)))))))
+
+(defun documents-backlink-search ()
+  "Search as `documents-search' does; C-t in the prompt lists every match."
+  (interactive nil documents-mode)
+  (let* ((list-all nil)
+         (text (minibuffer-with-setup-hook
+                   (:append (lambda ()
+                              (let ((map (make-sparse-keymap)))
+                                (set-keymap-parent map (current-local-map))
+                                (keymap-set map "C-t" (lambda () (interactive)
+                                                        (setq list-all t)
+                                                        (exit-minibuffer)))
+                                (use-local-map map))))
+                 (read-string (format-prompt "Search (C-t: list all)" documents--sought)))))
+    (when (string-empty-p text)
+      (setq text (or documents--sought (user-error "Nothing to search for"))))
+    (if list-all
+        (documents-backlink-search-list text)
+      (documents-search text))))
+
+;;;; Labels, `f'
+
+(defun documents-backlink--note-text (link)
+  "The whole text of LINK's note, unsaved changes included."
+  (with-temp-buffer
+    (let* ((note (plist-get link :note))
+           (visiting (find-buffer-visiting note)))
+      (if visiting
+          (insert (with-current-buffer visiting
+                    (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))))
+        (insert-file-contents note)))
+    (buffer-string)))
+
+(defun documents-backlink--start (pos)
+  "Where to start showing a note linked at POS: its heading, or a few above."
+  (save-excursion
+    (goto-char (min (point-max) pos))
+    (forward-line -6)
+    (let ((far (point)))
+      (goto-char (min (point-max) pos))
+      (if (re-search-backward "^#+ " far t) (point) far))))
+
+(defun documents-backlink--scroll (window lines)
+  "Scroll the card in WINDOW by LINES screen lines."
+  (when (window-live-p window)
+    (with-current-buffer (window-buffer window)
+      (save-excursion
+        (goto-char (window-start window))
+        (vertical-motion lines window)
+        ;; Not past the last line.
+        (when (eobp) (vertical-motion -1 window))
+        (set-window-start window (point))
+        (set-window-point window (point))))))
+
+(defconst documents-backlink--scrolling
+  '((down . 1) (up . -1) (?j . 1) (?k . -1) (?\C-n . 1) (?\C-p . -1)
+    (next . 12) (prior . -12) (?\s . 12) (?\d . -12))
+  "The keys that scroll a note's card, and by how many lines.")
+
+(defun documents-backlink--peek (link)
+  "Show LINK's note in a card, at the link; o or RET opens the note."
+  (let ((card (get-buffer-create " *documents-backlink-note*"))
+        (text (documents-backlink--note-text link))
+        (start nil)
+        (window nil)
+        (key nil))
+    (with-current-buffer card
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (when (fboundp 'romacs-markdown-mode)
+          (delay-mode-hooks (romacs-markdown-mode)))
+        (insert text)
+        (font-lock-ensure)
+        (setq start (documents-backlink--start (plist-get link :pos)))
+        (setq-local mode-line-format nil cursor-type nil truncate-lines nil
+                    header-line-format (format " %s    ↑↓ 滚动  o 打开  q 关闭"
+                                               (file-name-nondirectory (plist-get link :note))))
+        (goto-char start)))
+    (unwind-protect
+        (progn
+          (if (fboundp 'romacs-layer-show)
+              (let ((lines (min 18 (with-current-buffer card (count-lines (point-min) (point-max))))))
+                (romacs-layer-show card :position 'center :columns 72 :lines (+ lines 2) :max-lines 20))
+            (display-buffer card))
+          (setq window (get-buffer-window card t))
+          (when window
+            (set-window-start window start)
+            (set-window-point window start))
+          (while (progn
+                   (setq key (read-key "↑↓ 滚动，o 打开笔记，q 关闭"))
+                   (assq key documents-backlink--scrolling))
+            (documents-backlink--scroll window (cdr (assq key documents-backlink--scrolling)))))
+      (if (fboundp 'romacs-layer-hide)
+          (romacs-layer-hide card)
+        (when window (quit-window nil window))))
+    (cond
+     ((memq key '(?o ?\r return)) (documents-backlink--visit link))
+     ((memq key '(?q ?\e ?\C-g escape)))
+     ;; Anything else closes the card and does what it does.
+     (t (push key unread-command-events)))))
+
+(defun documents-backlink-flash ()
+  "Label links, highlights and backlinks in view; follow, read or peek one."
+  (interactive nil documents-mode)
+  (setq documents-backlink--links 'unread)
+  (documents--paint-marks)
+  (let* ((spans (documents-flash--spans))
+         (targets (append (documents-flash--links spans)
+                          (documents-flash--highlights spans)
+                          (documents-backlink--in-view))))
+    (unless targets (user-error "No link, highlight or backlink in view"))
+    (when-let* ((one (documents-flash--read "Jump: " targets)))
+      (cond ((plist-get one :backlink) (documents-backlink--peek (plist-get one :backlink)))
+            ((plist-get one :link) (documents--follow (plist-get one :link)))
+            (t (message "Highlight: %s" (plist-get one :contents)))))))
+
+;; A link, a highlight and a backlink often cover the same words, so their
+;; labels are told apart: a link's is before the passage, the others' after
+;; it, a backlink's in the backlink's colour.
+(defun documents-backlink--after-p (choice)
+  "Whether CHOICE, (LABEL . TARGET), is labelled after its passage: a
+highlight or a backlink, not a link or a line `s' jumps to."
+  (let ((target (cdr choice)))
+    (and (car choice)
+         (or (plist-get target :backlink)
+             (not (or (plist-get target :link) (plist-get target :pos)))))))
+
+(defun documents-backlink--labels (build choices typed)
+  "Call BUILD, `documents-flash--build', on CHOICES and TYPED, adding
+the labels that go after their passage."
+  (let* ((marks (funcall build (cl-remove-if #'documents-backlink--after-p choices) typed))
+         (unit (/ documents-flash-dot (float documents-flash--scale)))
+         (colour (append (butlast (documents-backlink--color 'documents-backlink)) '(1.0)))
+         (boxes nil))
+    (pcase-dolist (`(,label . ,target) (cl-remove-if-not #'documents-backlink--after-p choices))
+      (when (string-prefix-p typed label)
+        (let* ((page (plist-get target :page))
+               (last (car (last (plist-get target :rects))))
+               (size (documents-flash--label-size label))
+               (x (+ (nth 2 last) unit))
+               (y (max 0.0 (- (nth 1 last) (* 0.5 unit (cdr size))))))
+          ;; Two on one passage stand side by side.
+          (while (member (list page x y) boxes)
+            (setq x (+ x (* unit (1+ (car size))))))
+          (push (list page x y) boxes)
+          (let ((drawn (documents-flash--draw page x y label unit)))
+            ;; The first mark is the box behind the letters.
+            (when (plist-get target :backlink)
+              (setf (nth 2 (car drawn)) colour))
+            (setq marks (append marks drawn))))))
+    marks))
+
+(with-eval-after-load 'documents-flash
+  (advice-add 'documents-flash--build :around #'documents-backlink--labels))
+
+;; documents-flash.el's `f', with the backlinks added.
+(with-eval-after-load 'documents-flash
+  (advice-add 'documents-flash :override #'documents-backlink-flash))
 
 ;;;; From a note
 
@@ -707,6 +923,8 @@ RECTS are the passage's on PAGE, for the preview."
 
 ;;;; Keys and hooks
 
+(keymap-set documents-mode-map "C-s" #'documents-backlink-search)
+(keymap-set documents-mode-map "C-t" #'documents-backlink-search-list)
 (keymap-set documents-mode-map "a y" #'documents-backlink-copy)
 (keymap-set documents-mode-map "a Y" #'documents-backlink-send)
 (keymap-set documents-mode-map "a o" #'documents-backlink-open)

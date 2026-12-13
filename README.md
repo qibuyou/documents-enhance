@@ -2,20 +2,50 @@ English | [中文](README_zh.md)
 
 # documents.el Enhancements
 
-This project enhances the `documents.el` that ships with [romacs](https://github.com/romacs-org/romacs), with some changes and improvements and Vim-like operations.
+Enhancements for the `documents.el` that ships with [romacs](https://github.com/romacs-org/romacs): move, select and highlight in a PDF with Vim-like keys, and link PDFs with Markdown notes in both directions, without the mouse.
 
-| Dependency                                                                               | Used for                                                               |
-|------------------------------------------------------------------------------------------|------------------------------------------------------------------------|
-| [MuPDF](https://mupdf.com) and [cJSON](https://github.com/DaveGamble/cJSON) (C libraries) | Writing highlight annotations into the PDF: add, edit, delete and list |
-| [pinyinlib](https://github.com/cute-jumper/pinyinlib.el) (Elisp library)                  | Flash jump by English letters or Chinese Pinyin initials               |
+## Features
 
-## Installation and Configuration
+- **Caret mode**: move a caret through the page text, select and copy
+- **Flash jump**: type a letter to reach a link, highlight, backlink or any text in view
+- **Highlights**: written into the PDF, so other readers show them too
+- **Backlinks**: passages your notes link to are marked in the PDF, which is left unchanged
+- **Search preview**: list every match and see its page as you choose
+- **Night mode**: inverts the lightness of pages and keeps their hues
+
+## Dependencies
+
+| Dependency | Used for |
+|---|---|
+| [MuPDF](https://mupdf.com), [cJSON](https://github.com/DaveGamble/cJSON) (C libraries) | Building the highlight program, which writes annotations into the PDF |
+| [pinyinlib](https://github.com/cute-jumper/pinyinlib.el) (Elisp library, MELPA) | Matching Chinese Pinyin initials with `s` |
+
+## Installation
+
+### 1. Clone
 
 ```shell
-git clone git@github.com:qibuyou/documents-enhance.git ~/.config/romacs/lisp/documents-enhance
+git clone https://github.com/qibuyou/documents-enhance.git ~/.config/romacs/lisp/documents-enhance
 ```
 
-Add the following to `~/.config/romacs/init.el`:
+### 2. Build the highlight program
+
+Debian / Ubuntu:
+
+```shell
+sudo apt install build-essential libmupdf-dev libcjson-dev libfreetype-dev libharfbuzz-dev \
+  libjbig2dec0-dev libjpeg-dev libopenjp2-7-dev libgumbo-dev libmujs-dev zlib1g-dev
+cd ~/.config/romacs/lisp/documents-enhance
+make
+```
+
+On other distributions, install the development packages of MuPDF and cJSON, then run `make`. The Makefile detects whether MuPDF is a static or a shared library. If linking still fails with a shared one, run `make MUPDF_LIBS=-lmupdf`.
+
+After your system upgrades MuPDF, rebuild with `make -B`.
+
+### 3. Configure
+
+Add to `~/.config/romacs/init.el`:
 
 ```elisp
 (add-to-list 'load-path (locate-user-emacs-file "lisp/documents-enhance"))
@@ -25,74 +55,115 @@ Add the following to `~/.config/romacs/init.el`:
   (require 'documents-highlight)
   (require 'documents-flash)
   (require 'documents-backlink)
-  (setq documents-backlink-directory "~/notes/"))
+  (setq documents-backlink-directory "~/notes/"))  ; your notes, subdirectories included
 ```
 
-`s` also needs [pinyinlib](https://github.com/cute-jumper/pinyinlib.el), which is installed separately (available on MELPA).
+To jump from a note to the exact passage before any PDF has been opened, add `(require 'documents)` after the block above.
 
-### Highlight program
-
-The repository includes a prebuilt `documents-highlight` for x86_64 Linux, built on Ubuntu 24.04. It needs no compiling, only these runtime libraries:
-
-```shell
-sudo apt install libcjson1 libfreetype6 libharfbuzz0b libjbig2dec0 libjpeg-turbo8 libopenjp2-7 libgumbo2 libmujs3 zlib1g
-```
-
-To build it yourself (Debian / Ubuntu), run this in the cloned directory:
-
-```shell
-cd ~/.config/romacs/lisp/documents-enhance
-sudo apt install build-essential libmupdf-dev libcjson-dev libfreetype-dev libharfbuzz-dev \
-  libjbig2dec0-dev libjpeg-dev libopenjp2-7-dev libgumbo-dev libmujs-dev zlib1g-dev
-make -B
-```
-
-The Makefile detects how MuPDF is packaged. If linking still fails where MuPDF is a shared library, run `make -B MUPDF_LIBS=-lmupdf`.
-
-## Enhanced `f` Key
+## Flash Jump
 
 ![demo_flash](assets/demo_flash.gif)
 
-The original behaviour of `f` has changed: pressing `f` now shows letter labels on links and highlights.
+| Key | Action |
+|---|---|
+| `f` | Label links, highlights and backlinks |
+| `s` | Jump to text in view, by English letters or Chinese Pinyin initials |
+| `S` | Search again (formerly `s`) |
 
-## Caret Mode and Flash Jump
+The labels of `f` differ by position and colour:
+
+| Label | Position | When chosen |
+|---|---|---|
+| Link (red) | Start of the text | Follows the link |
+| Highlight (red) | End of the text | Shows the highlight's contents |
+| Backlink (purple) | End of the text | Previews the note |
+
+In a note preview: `↑` `↓` (or `j` `k`) scroll, `PageUp` `PageDown` and Space page, `o` or Enter opens the note, `q` closes.
+
+## Caret Mode
 
 ![demo_caret](assets/demo_caret.gif)
 
-- `s` jumps to text in view, with or without the caret, matching English or Chinese Pinyin. Search again, formerly on `s`, is now `S`
-- `c` shows the caret and enters caret mode
-- Move the caret with Vim-style `e`/`w`/`b`
-- `C-g` leaves caret mode
-- `q` leaves caret mode
+Press `c` to enter.
 
-## Select Mode from Caret Mode
+| Key | Action |
+|---|---|
+| `h` `j` `k` `l` | Left, down, up, right |
+| `w` `b` `e` | Next word, previous word, end of word |
+| `0` `$` | Start of line, end of line |
+| `{` `}` | Previous block, next block |
+| `q` | Leave caret mode |
+| `C-g` | Cancel the selection; with none, leave caret mode |
+
+## Select Mode
 
 ![demo_select](assets/demo_select.gif)
 
-- `v` in caret mode starts selecting; the caret changes colour
-- Move the caret with Vim-style `e`/`w`/`b`
-- `C-g` goes from select mode back to caret mode
-- `q` skips caret mode and returns straight to the normal view, hiding the caret
-- `y` copies the selection
+| Key | Action |
+|---|---|
+| `v` | Start selecting; the caret changes colour |
+| `V` | Select whole lines |
+| `o` | Swap the ends of the selection |
+| `y` | Copy |
 
-## Highlights, Annotations and Backlinks
+## Highlights
 
 ![demo_highlight](assets/demo_highlight.gif)
+
+First select text with `c` and `v`, or with the mouse.
+
+| Key | Action |
+|---|---|
+| `a h` | Highlight; `C-u a h` adds a note |
+| `a e` | Edit the note |
+| `a d` | Delete a highlight or backlink (asks first) |
+| `a l` | List highlights and backlinks, preview and go to one |
+
+Highlights are written into the PDF file itself.
+
+## Backlinks
+
 ![demo_backlink](assets/demo_backlink.gif)
 
-In select mode, you can highlight the selected text or make a backlink to it.
+| Key | Action |
+|---|---|
+| `a y` | Highlight the selection and copy a quote with a link; `C-u a y` copies the link only |
+| `a Y` | Insert the quote and link into the last Markdown note used |
+| `a o` | Open the note behind a backlink; `C-u a o` chooses from all |
+| `a r` | Reread the notes and drop temporary highlights |
 
-- `a h` highlight and annotate
-- `a e` edit a highlight's note
-- `a d` delete a highlight or backlink (asks first)
-- `a l` list highlights and backlinks, and go to one
-- `a y` highlight the selection and copy a backlink to it
-- `a Y` send the backlink straight to the last Markdown note used
-- `a o` open the note behind a backlink
-- `a r` reread the notes
+In a Markdown note, `C-c C-o` opens the link at point and goes to the passage.
 
-A highlight made with `a y` is temporary until a saved note holds its link.
+A link looks like this; `a y` and `a Y` write the coordinates:
 
-## In Markdown
+```markdown
+[book, p. 3](file:///path/book.pdf#page=3&rect=3,72.0,60.0,140.0,76.0)
+```
 
-- `C-c C-o` opens the PDF link at point
+Notes:
+
+- A highlight made by `a y` is temporary until a saved note holds its link.
+- Delete the link from the note and save, and the highlight in the PDF goes too.
+- Links record the file's path, so update them if you move or rename the PDF.
+
+## Search
+
+| Key | Action |
+|---|---|
+| `C-s` | Search; `C-t` in the prompt lists every match instead |
+| `C-t` | List every match (up to 500), preview and go to one |
+
+## Night Mode
+
+Press `i` to toggle. Highlights and previews follow.
+
+## Customization
+
+| Variable | Default | Effect |
+|---|---|---|
+| `documents-backlink-directory` | `"~/notes/"` | Where your notes are |
+| `documents-backlink-preview` | `t` | Whether `a l` and the search list preview the page |
+| `documents-backlink-preview-size` | `(60 . 16)` | Largest preview, in columns and lines |
+| `documents-highlight-color` | `"#ffd933"` | Colour of new highlights |
+
+Page previews need `romacs-complete-mode`.
