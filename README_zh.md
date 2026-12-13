@@ -18,7 +18,7 @@
 | 依赖 | 用途 |
 |---|---|
 | [MuPDF](https://mupdf.com)、[cJSON](https://github.com/DaveGamble/cJSON)（C 库） | 编译高亮程序，把注释写入 PDF |
-| [pinyinlib](https://github.com/cute-jumper/pinyinlib.el)（Elisp 库，MELPA） | `s` 跳转时匹配中文拼音首字母 |
+| [pinyinlib](https://github.com/cute-jumper/pinyinlib.el)（Elisp 库，MELPA，**可选**） | 安装后 `s` 跳转还能按拼音首字母匹配中文 |
 
 ## 安装
 
@@ -67,7 +67,7 @@ make
 | 按键 | 作用 |
 |---|---|
 | `f` | 给链接、高亮、反向链接标上字母 |
-| `s` | 跳到视野中的文字，支持英文和中文拼音首字母 |
+| `s` | 跳到视野中的文字；装了 pinyinlib 时支持中文拼音首字母 |
 | `S` | 继续上一次搜索（原来的 `s`） |
 
 `f` 的字母按位置和颜色区分：

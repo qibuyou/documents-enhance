@@ -18,7 +18,7 @@ Enhancements for the `documents.el` that ships with [romacs](https://github.com/
 | Dependency | Used for |
 |---|---|
 | [MuPDF](https://mupdf.com), [cJSON](https://github.com/DaveGamble/cJSON) (C libraries) | Building the highlight program, which writes annotations into the PDF |
-| [pinyinlib](https://github.com/cute-jumper/pinyinlib.el) (Elisp library, MELPA) | Matching Chinese Pinyin initials with `s` |
+| [pinyinlib](https://github.com/cute-jumper/pinyinlib.el) (Elisp library, MELPA, **optional**) | When installed, `s` also matches Chinese by Pinyin initials |
 
 ## Installation
 
@@ -67,7 +67,7 @@ To jump from a note to the exact passage before any PDF has been opened, add `(r
 | Key | Action |
 |---|---|
 | `f` | Label links, highlights and backlinks |
-| `s` | Jump to text in view, by English letters or Chinese Pinyin initials |
+| `s` | Jump to text in view; with pinyinlib, Chinese by Pinyin initials too |
 | `S` | Search again (formerly `s`) |
 
 The labels of `f` differ by position and colour:

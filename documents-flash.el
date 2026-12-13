@@ -8,11 +8,11 @@
 ;; type it to follow the link, or to read the highlight's note.  With
 ;; documents-highlight.el loaded, `a d' and `a e' pick by label too.
 ;;
-;; With documents-caret.el and pinyinlib, `s', with or without the caret,
-;; puts the caret on text in view, after ace-pinyin: type what it starts
-;; with, a letter standing for itself or for the Chinese characters whose
-;; pinyin starts with it, until its label shows, and type that.  The
-;; search's next match, which `s' was, is then `S'.
+;; With documents-caret.el, `s', with or without the caret, puts the caret
+;; on text in view: type what it starts with until its label shows, and type
+;; that.  When pinyinlib is installed, after ace-pinyin, a letter also stands
+;; for the Chinese characters whose pinyin starts with it.  The search's next
+;; match, which `s' was, is then `S'.
 ;;
 ;;   (add-to-list 'load-path "/path/to/this/directory")
 ;;   (with-eval-after-load 'documents (require 'documents-flash))
@@ -35,7 +35,7 @@
 (defvar documents--pages)
 (defvar documents--top)
 (defvar documents--size)
-;; documents-caret.el's and pinyinlib's, loaded by `documents-flash-jump'.
+;; documents-caret.el's and, when installed, pinyinlib's, loaded on use.
 (declare-function documents-caret-mode "documents-caret" (&optional arg))
 (declare-function documents-caret--lines "documents-caret" (page))
 (declare-function documents-caret--move "documents-caret" (pos &optional keep-goal))
@@ -306,8 +306,11 @@
                            collect (list page number line (documents-flash--text line)))))
 
 (defun documents-flash--regexp (pattern)
-  "The regexp for PATTERN, each letter itself or a pinyin initial."
-  (pinyinlib-build-regexp-string pattern))
+  "The regexp for PATTERN: itself, and with pinyinlib each letter may
+also be a pinyin initial."
+  (if (require 'pinyinlib nil t)
+      (pinyinlib-build-regexp-string pattern)
+    (regexp-quote pattern)))
 
 (defun documents-flash--matches (pattern lines)
   "Where PATTERN is found in LINES, each (LINE-ENTRY START END)."
@@ -382,18 +385,18 @@ the word's, unless they are known already."
 ;;;###autoload
 (defun documents-flash-jump ()
   "Put the caret on text in view, found by what it starts with.
-Letters stand for themselves or for pinyin initials.  Type until the
-target has a label, then the label; RET takes the nearest.  While visual,
+Letters stand for themselves and, with pinyinlib installed, for pinyin
+initials.  Type until the target has a label, then the label; RET takes
+the nearest.  While visual,
 the selection goes with the caret."
   (interactive nil documents-mode)
   (require 'documents-caret)
-  (require 'pinyinlib)
   (let ((lines (documents-flash--view-lines (documents-flash--spans)))
         (pattern "") (choices nil) (chosen nil) (done nil))
     (unless lines (user-error "No text in view"))
     (unwind-protect
         (while (not done)
-          (let ((char (read-char-exclusive (concat "Pinyin: " pattern))))
+          (let ((char (read-char-exclusive (concat "Jump to text: " pattern))))
             (cond
              ((memq char '(?\e ?\C-g)) (setq done t))
              ((eq char ?\r) (setq chosen (cdar choices) done t))
