@@ -15,8 +15,8 @@
 ;; In `documents-night-mode' the page is inverted, highlights with it, so
 ;; each is tinted again with `documents-highlight-night'.
 ;;
-;; Romacs's engine only reads, so documents-highlight.py, kept beside this
-;; file, writes: it needs Python with PyMuPDF (pip install pymupdf).  This
+;; Romacs's engine only reads, so documents-highlight, a small C program on
+;; MuPDF, writes: build it with `make' beside this file.  This
 ;; changes the PDF, by appending to it.  Romacs knows a document by its
 ;; contents, so its place and notes are moved to what it is afterwards.
 
@@ -51,10 +51,6 @@
 (defvar documents-caret--quotes)
 (declare-function documents-caret--center "documents-caret" (pos))
 
-(defcustom documents-highlight-python "python3"
-  "The Python that has PyMuPDF."
-  :type 'string :group 'documents)
-
 (defcustom documents-highlight-color "#ffd933"
   "The colour of new highlights, as #RRGGBB."
   :type 'string :group 'documents)
@@ -70,30 +66,32 @@ Higher is brighter, and the text on it harder to read."
 (defvar-local documents-highlight--cache nil
   "The file's highlights as last read: (MODIFICATION-TIME . LIST).")
 
-(defconst documents-highlight--script
-  (expand-file-name "documents-highlight.py"
-                    (file-name-directory (or load-file-name buffer-file-name)))
-  "The program that writes highlights.")
+(defcustom documents-highlight-program
+  (let ((built (expand-file-name "documents-highlight"
+                                 (file-name-directory (or load-file-name buffer-file-name)))))
+    (if (file-executable-p built) built "documents-highlight"))
+  "The program that writes highlights.
+By default the one built beside this file, else the one on `exec-path'."
+  :type 'string :group 'documents)
 
 ;;;; The file
 
 (defun documents-highlight--call (op &rest fields)
-  "Ask the script for OP with FIELDS, a plist, on this document: its answer."
-  (unless (file-exists-p documents-highlight--script)
-    (user-error "Missing %s" documents-highlight--script))
+  "Ask the program for OP with FIELDS, a plist, on this document: its answer."
+  (unless (executable-find documents-highlight-program)
+    (user-error "Missing %s (run `make' in documents-enhance)" documents-highlight-program))
   (let ((request (json-serialize (append (list :op op :file (expand-file-name buffer-file-name))
                                          (and documents--password (list :password documents--password))
                                          fields)))
         (coding-system-for-read 'utf-8)
         (coding-system-for-write 'utf-8))
     (with-temp-buffer
-      (let* ((status (call-process-region request nil documents-highlight-python nil t nil
-                                          documents-highlight--script))
+      (let* ((status (call-process-region request nil documents-highlight-program nil t))
              (answer (progn (goto-char (point-min))
                             (and (eql status 0)
                                  (ignore-errors (json-parse-buffer :object-type 'plist :array-type 'list))))))
         (unless answer
-          (user-error "documents-highlight.py failed (is PyMuPDF installed?): %s" (string-trim (buffer-string))))
+          (user-error "documents-highlight failed: %s" (string-trim (buffer-string))))
         (when (plist-get answer :error)
           (user-error "%s" (plist-get answer :error)))
         answer))))
@@ -201,11 +199,34 @@ Higher is brighter, and the text on it harder to read."
 
 ;;;; Night mode
 
+(defconst documents-highlight--bulge 0.2357
+  "How far a highlight's rounded ends reach, of its height.
+It is the control points' distance in the curve MuPDF draws.")
+
+(defun documents-highlight--rounded (rect)
+  "RECT as slices that follow the rounded ends a highlight is drawn with.
+Night mode tints over that shape, and marks can only be boxes."
+  (pcase-let* ((`(,x0 ,y0 ,x1 ,y1) rect)
+               (h (- y1 y0))
+               (k documents-highlight--bulge)
+               (n 12))
+    ;; On a turned page the ends are not left and right: leave such boxes.
+    (if (> h (* 2 (- x1 x0)))
+        (list rect)
+      (cl-flet ((height (u) (+ y0 (* h (+ (* 3 k u (- 1 u) (- 1 u))
+                                          (* 3 (- 1 k) u u (- 1 u))
+                                          (* u u u))))))
+        (cl-loop for i below n
+                 for u = (/ (+ i 0.5) n)
+                 for out = (* 3 k h u (- 1 u))
+                 collect (list (- x0 out) (height (/ (float i) n))
+                               (+ x1 out) (height (/ (float (1+ i)) n))))))))
+
 (defun documents-highlight--cached ()
   "The file's highlights, read again only when the file has changed."
   (let ((time (file-attribute-modification-time (file-attributes buffer-file-name))))
     (unless (equal time (car documents-highlight--cache))
-      ;; Painting must go on without them: not a PDF, or no PyMuPDF.
+      ;; Painting must go on without them: not a PDF, or the program not built.
       (setq documents-highlight--cache
             (cons time (with-demoted-errors "Highlights not read: %S"
                          (documents-highlight--list))))))
@@ -220,7 +241,9 @@ Higher is brighter, and the text on it harder to read."
                           (list documents-highlight-night-opacity)))
            (tints (cl-loop for one in (documents-highlight--cached)
                            append (cl-loop for rect in (plist-get one :rects)
-                                           collect (list (plist-get one :page) rect color))))
+                                           append (cl-loop for slice in (documents-highlight--rounded rect)
+                                                           collect (list (plist-get one :page)
+                                                                         slice color)))))
            (send (symbol-function 'romacs-document--marks)))
       (cl-letf (((symbol-function 'romacs-document--marks)
                  ;; Beneath the search's marks and the caret.

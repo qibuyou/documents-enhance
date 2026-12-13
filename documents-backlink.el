@@ -1,0 +1,603 @@
+;;; documents-backlink.el --- PDF++ style backlinks for documents-mode  -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+
+;; A Markdown link that names a selection,
+;;   [text](file:///x.pdf#page=3&rect=3,x0,y0,x1,y1_3,x0,y0,x1,y1)
+;; tints that passage in the PDF.  The PDF file is never changed: the tints
+;; are read from the notes.
+;;
+;; Select with the pointer, or with documents-caret.el (c, move, v, move).
+;; In a PDF:
+;;   a y   highlight the selection and copy a quote with a link (C-u: the link
+;;         only); the highlight lasts once a saved note holds the link
+;;   a Y   put that straight into the last Markdown note, and stay here
+;;   a o   open the note behind a highlight (labels with documents-flash.el)
+;;   a d   delete a highlight or a backlink, after asking
+;;   a l   list highlights and backlinks (marked 反向), and go to one
+;;   a r   read the notes again
+;; Following such a link in Markdown opens the PDF and marks the passage
+;; (C-g drops the mark).
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'documents)
+
+(declare-function documents-mark "documents" (hits))
+(declare-function documents-goto-page "documents" (page &optional y center))
+(declare-function documents--paint-marks "documents" ())
+(declare-function documents-cancel "documents" ())
+(declare-function documents-highlight--list "documents-highlight" ())
+(declare-function documents-highlight--write "documents-highlight" (op &rest fields))
+(declare-function documents-highlight--selection "documents-highlight" ())
+(declare-function documents-highlight--touching "documents-highlight" (all page rects))
+(declare-function documents-caret--center "documents-caret" (pos))
+(defvar documents-caret--pos)
+(declare-function documents-caret-mode "documents-caret" (&optional arg))
+(declare-function documents-flash--read "documents-flash" (prompt targets))
+(declare-function documents-flash--spans "documents-flash" ())
+(declare-function documents-flash--visible "documents-flash" (page rect spans))
+(defvar documents--page)
+(defvar documents--selection)
+(defvar documents-caret--areas)
+(defvar documents-caret--text)
+(defvar romacs-markdown-follow-link-functions)
+
+(defcustom documents-backlink-directory "~/notes/"
+  "Where the Markdown notes are, subdirectories included."
+  :type 'directory :group 'documents)
+
+(defface documents-backlink '((t :background "#c678dd"))
+  "A passage a note links to: its background tints the page." :group 'documents)
+
+(defface documents-backlink-current '((t :background "#ff8c00"))
+  "The linked passage last chosen from the list." :group 'documents)
+
+(defvar-local documents-backlink--current nil
+  "The areas of the passage last chosen from the list, or nil.")
+
+(defvar-local documents-backlink--links 'unread
+  "Links to this document, each (:note :pos :text :page :areas), or `unread'.")
+
+(defvar-local documents-backlink--pending nil
+  "Areas copied with `a y', tinted before any note holds their link.")
+
+;;;; Links
+
+(defun documents-backlink--encode (path)
+  "Percent-encode the characters of PATH that would break a Markdown link."
+  (replace-regexp-in-string
+   "[] ()<>#%?[]" (lambda (c) (format "%%%02X" (aref c 0))) path t t))
+
+(defun documents-backlink--decode (path)
+  "Undo `documents-backlink--encode' on PATH."
+  (decode-coding-string (url-unhex-string (encode-coding-string path 'utf-8)) 'utf-8))
+
+(defun documents-backlink--file (dest dir)
+  "The file that the path part DEST of a link names, from a note in DIR."
+  (expand-file-name
+   (if (string-match "\\`file://\\(?:localhost\\)?" dest)
+       (documents-backlink--decode (substring dest (match-end 0)))
+     (documents-backlink--decode dest))
+   dir))
+
+(defun documents-backlink--areas (string)
+  "The boxes STRING names, \"P,X0,Y0,X1,Y1_...\", as (PAGE RECT)."
+  (cl-loop for one in (split-string (or string "") "_" t)
+           for numbers = (mapcar #'string-to-number (split-string one ","))
+           when (= (length numbers) 5)
+           collect (list (car numbers) (cdr numbers))))
+
+(defun documents-backlink--format-areas (areas)
+  "AREAS, each (PAGE RECT), as a link carries them."
+  (mapconcat (lambda (area)
+               (format "%d,%s" (car area)
+                       (mapconcat (lambda (n) (format "%.1f" n)) (cadr area) ",")))
+             areas "_"))
+
+(defun documents-backlink--parse (dest)
+  "DEST as (PATH PAGE AREAS) if it links to a page of a PDF."
+  (when (string-match "\\`\\(.*\\.[pP][dD][fF]\\)#page=\\([0-9]+\\)\\(.*\\)\\'" dest)
+    (let ((path (match-string 1 dest))
+          (page (string-to-number (match-string 2 dest)))
+          (rest (match-string 3 dest)))
+      (list path page
+            (and (string-match "&rect=\\([0-9.,_]+\\)" rest)
+                 (documents-backlink--areas (match-string 1 rest)))))))
+
+;;;; Reading the notes
+
+(defun documents-backlink--notes ()
+  "The notes to read: those in the directory, and Markdown files being visited."
+  (delete-dups
+   (append
+    (when (file-directory-p documents-backlink-directory)
+      ;; Not the lock files, ".#name.md", that unsaved buffers leave.
+      (mapcar #'file-truename
+              (cl-remove-if-not
+               #'file-exists-p
+               (directory-files-recursively documents-backlink-directory
+                                            "\\`\\(?:[^.]\\|\\.[^#]\\).*\\.md\\'"))))
+    (cl-loop for buffer in (buffer-list)
+             for file = (buffer-file-name buffer)
+             when (and file (string-suffix-p ".md" file))
+             collect (file-truename file)))))
+
+(defun documents-backlink--scan (pdf)
+  "The links to PDF in the notes."
+  (let ((target (file-truename pdf)) (found nil))
+    (dolist (note (documents-backlink--notes))
+      ;; One note that cannot be read does not lose the rest.
+      (with-demoted-errors "Note skipped: %S"
+       (with-temp-buffer
+        ;; What is being written counts before it is saved.
+        (let ((visiting (find-buffer-visiting note)))
+          (if visiting
+              (insert (with-current-buffer visiting
+                        (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))))
+            (insert-file-contents note)))
+        (goto-char (point-min))
+        (while (re-search-forward "](\\([^)\n]+\\))" nil t)
+          (let ((pos (match-beginning 0)) (dest (match-string 1)))
+            (pcase (save-match-data (documents-backlink--parse dest))
+              (`(,path ,page ,areas)
+               (when (save-match-data
+                       (equal target (file-truename
+                                      (documents-backlink--file path (file-name-directory note)))))
+                 (push (list :note note :pos pos :page page :areas areas
+                             :text (string-trim (buffer-substring-no-properties
+                                                 (line-beginning-position) (line-end-position))))
+                       found)))))))))
+    (nreverse found)))
+
+(defun documents-backlink--links ()
+  "This document's backlinks, read once until something changes."
+  (when (eq documents-backlink--links 'unread)
+    (setq documents-backlink--links
+          (with-demoted-errors "Backlinks not read: %S"
+            (documents-backlink--scan buffer-file-name)))
+    ;; A passage a note holds now is the note's to keep or drop.
+    (dolist (link documents-backlink--links)
+      (dolist (area (plist-get link :areas))
+        (setq documents-backlink--pending
+              (cl-remove (documents-backlink--format-areas (list area))
+                         documents-backlink--pending
+                         :key (lambda (a) (documents-backlink--format-areas (list a)))
+                         :test #'equal)))))
+  documents-backlink--links)
+
+(defun documents-backlink-refresh (&optional drop)
+  "Read the notes again and draw the highlights, in every open document.
+With DROP, as when called by key, forget what `a y' tinted here."
+  (interactive (list t))
+  (when drop (setq documents-backlink--pending nil))
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (derived-mode-p 'documents-mode)
+        (setq documents-backlink--links 'unread)
+        (documents--paint-marks)))))
+
+(defun documents-backlink--saved ()
+  "Refresh when a note is saved."
+  (when (and buffer-file-name (string-suffix-p ".md" buffer-file-name))
+    (documents-backlink-refresh)))
+
+;;;; Drawing
+
+(defun documents-backlink--color (face)
+  "FACE's background as (R G B A), for a tint."
+  (append (or (color-name-to-rgb (or (face-background face nil t) "orchid"))
+              '(0.78 0.47 0.87))
+          '(0.4)))
+
+(defun documents-backlink--key (area)
+  "What tells AREA apart, to the precision a link keeps."
+  (documents-backlink--format-areas (list area)))
+
+(defun documents-backlink--passages ()
+  "Every highlighted passage, each a list of areas, in reading order."
+  (sort (cl-delete-duplicates
+         (append (cl-loop for link in (documents-backlink--links)
+                          when (plist-get link :areas) collect (plist-get link :areas))
+                 (mapcar #'list documents-backlink--pending))
+         :key (lambda (areas) (documents-backlink--key (car areas)))
+         :test #'equal)
+        (lambda (a b)
+          (let ((p (car a)) (q (car b)))
+            (if (= (car p) (car q))
+                (< (nth 1 (cadr p)) (nth 1 (cadr q)))
+              (< (car p) (car q)))))))
+
+(defun documents-backlink--paint (paint)
+  "Call PAINT, `documents--paint-marks', with the linked passages tinted."
+  (if (not (and (derived-mode-p 'documents-mode) buffer-file-name))
+      (funcall paint)
+    (let* ((color (documents-backlink--color 'documents-backlink))
+           (here (documents-backlink--color 'documents-backlink-current))
+           (current (mapcar #'documents-backlink--key documents-backlink--current))
+           ;; One tint for one area, or the colour doubles.
+           (areas (cl-delete-duplicates
+                   (apply #'append (mapcar #'copy-sequence (documents-backlink--passages)))
+                   :key #'documents-backlink--key :test #'equal))
+           (tints (cl-loop for (page rect) in areas
+                           collect (list page rect
+                                         (if (member (documents-backlink--key (list page rect)) current)
+                                             here
+                                           color))))
+           (send (symbol-function 'romacs-document--marks)))
+      (cl-letf (((symbol-function 'romacs-document--marks)
+                 (lambda (id marks) (funcall send id (append tints marks)))))
+        (funcall paint)))))
+
+(defun documents-backlink--unmark (&rest _)
+  "Forget the current passage, before C-g does what else it does."
+  (when documents-backlink--current
+    (setq documents-backlink--current nil)
+    (documents--paint-marks)))
+
+;;;; From the PDF
+
+(defun documents-backlink--selection ()
+  "The selection as (TEXT . AREAS), each area (PAGE RECT)."
+  (let ((text (plist-get documents--selection :text)))
+    (unless text (user-error "Select text first: drag, or c then v"))
+    (cons text
+          (if (and (bound-and-true-p documents-caret--areas)
+                   (eq text (bound-and-true-p documents-caret--text)))
+              documents-caret--areas
+            (let ((page (plist-get documents--selection :page)))
+              (mapcar (lambda (rect) (list page rect)) (plist-get documents--selection :rects)))))))
+
+(defun documents-backlink--snippet (link-only)
+  "What to put in a note for the selection; only the link with LINK-ONLY."
+  (pcase-let* ((`(,text . ,areas) (documents-backlink--selection))
+               (page (car (car areas)))
+               (link (format "[%s, p. %d](file://%s#page=%d&rect=%s)"
+                             (replace-regexp-in-string
+                              "[][]" "\\\\\\&" (file-name-base buffer-file-name))
+                             page
+                             (documents-backlink--encode (expand-file-name buffer-file-name))
+                             page (documents-backlink--format-areas areas))))
+    (if link-only
+        link
+      (format "> %s\n> %s\n\n" (string-trim (replace-regexp-in-string "[ \t\n]+" " " text)) link))))
+
+(defun documents-backlink--done ()
+  "Drop the selection, and leave documents-caret.el's caret if it is on."
+  (when (bound-and-true-p documents-caret-mode)
+    (documents-caret-mode -1))
+  (documents-cancel))
+
+(defun documents-backlink-copy (&optional link-only)
+  "Copy a quote of the selection with a link to it; with LINK-ONLY, the link."
+  (interactive "P" documents-mode)
+  (let ((areas (cdr (documents-backlink--selection))))
+    (kill-new (documents-backlink--snippet link-only))
+    (setq documents-backlink--pending (append documents-backlink--pending areas))
+    ;; Draws the marks again, the new tint with them.
+    (documents-backlink--done))
+  (message "Copied and highlighted: paste into a note and save to keep it"))
+
+(defun documents-backlink-send (&optional link-only)
+  "Put the selection's quote and link into the last Markdown note used."
+  (interactive "P" documents-mode)
+  (let ((snippet (documents-backlink--snippet link-only))
+        (note (or (cl-find-if (lambda (b)
+                                (let ((file (buffer-file-name b)))
+                                  (and file (string-suffix-p ".md" file))))
+                              (buffer-list))
+                  (user-error "Open a Markdown note first"))))
+    (with-current-buffer note
+      (let ((window (get-buffer-window note)))
+        (when window (goto-char (window-point window)))
+        (unless (or (bolp) link-only) (insert "\n"))
+        (insert snippet)
+        (when window (set-window-point window (point)))))
+    (documents-backlink--done)
+    (documents-backlink-refresh)
+    (message "Added to %s (not saved yet)" (buffer-name note))))
+
+(defun documents-backlink--visit (link)
+  "Go to the note LINK is in."
+  (find-file-other-window (plist-get link :note))
+  (widen)
+  (goto-char (plist-get link :pos)))
+
+(defun documents-backlink--choose (links)
+  "One of LINKS, read by the note's line."
+  (let ((choices (cl-loop for link in links
+                          for n from 1
+                          collect (cons (format "%d. p.%d  %s: %s" n (plist-get link :page)
+                                                (file-name-base (plist-get link :note))
+                                                (plist-get link :text))
+                                        link))))
+    (cdr (assoc (completing-read "Backlink: " choices nil t) choices))))
+
+(defun documents-backlink--in-view ()
+  "The links whose passage is in view, as targets for documents-flash.el."
+  (let ((spans (documents-flash--spans)))
+    (cl-loop for link in (documents-backlink--links)
+             for areas = (plist-get link :areas)
+             for first = (car areas)
+             when (and first (documents-flash--visible (car first) (cadr first) spans))
+             collect (list :page (car first)
+                           :rects (cl-loop for (page rect) in areas
+                                           when (= page (car first)) collect rect)
+                           :backlink link))))
+
+(defun documents-backlink--pick (all prompt)
+  "The link meant: by label if in view, else from a list; with ALL, any."
+  ;; Read again: a link just pasted may not be saved yet.
+  (setq documents-backlink--links 'unread)
+  (documents--paint-marks)
+  (let* ((links (or (documents-backlink--links)
+                    (user-error "No note links to this PDF (read %d Markdown files, from %s and open buffers); paste the link into a .md note first"
+                                (length (documents-backlink--notes))
+                                documents-backlink-directory)))
+         ;; Labels need documents-flash.el to know what is in view; when it
+         ;; cannot tell, choose from a list.
+         (targets (and (not all) (featurep 'documents-flash)
+                       (ignore-errors (documents-backlink--in-view)))))
+    (cond
+     ((cdr targets)
+      (plist-get (documents-flash--read prompt targets) :backlink))
+     (targets (plist-get (car targets) :backlink))
+     (t (let* ((here (cl-remove-if-not (lambda (l) (= (plist-get l :page) documents--page)) links))
+               (some (if (or all (null here)) links here)))
+          (if (cdr some) (documents-backlink--choose some) (car some)))))))
+
+(defun documents-backlink-open (&optional all)
+  "Open the note behind a highlight; with ALL, choose from every backlink."
+  (interactive "P" documents-mode)
+  (when-let* ((link (documents-backlink--pick all "Note: ")))
+    (documents-backlink--visit link)))
+
+;;;; Deleting
+
+(defun documents-backlink--bounds (pos)
+  "Around the link whose \"](\" is at POS: (LINK QUOTE), each (BEG . END).
+LINK is the link, its whole line when nothing else is on it.  QUOTE is
+that line with the quoted lines above it, or nil when there are none."
+  (save-excursion
+    (goto-char pos)
+    (let* ((bol (line-beginning-position))
+           (beg (if (re-search-backward "\\(?:^\\|[^\\\\]\\)\\(\\[\\)" bol t)
+                    (match-beginning 1)
+                  (user-error "The link has changed; try again")))
+           (end (progn (goto-char pos) (search-forward ")" (line-end-position))))
+           (alone (and (string-match-p "\\`[ \t]*\\(?:>[ \t]*\\)*\\'"
+                                       (buffer-substring-no-properties bol beg))
+                       (string-blank-p (buffer-substring-no-properties end (line-end-position))))))
+      (if (not alone)
+          (list (cons beg end) nil)
+        (goto-char pos)
+        (let ((line (cons bol (min (point-max) (1+ (line-end-position)))))
+              (top bol))
+          (when (string-match-p "\\`[ \t]*>" (buffer-substring-no-properties bol beg))
+            (goto-char bol)
+            ;; Up to the block's start, or to the link of the quote before.
+            (while (and (= (forward-line -1) 0)
+                        (looking-at "[ \t]*>")
+                        (not (string-match-p "](.*#page=" (buffer-substring-no-properties
+                                                          (point) (line-end-position)))))
+              (setq top (point))))
+          (list line (and (< top bol) (cons top (cdr line)))))))))
+
+(defun documents-backlink--candidates ()
+  "Everything `a d' can remove, each (:page :rects) and what it is."
+  (append
+   (when (fboundp 'documents-highlight--list)
+     (cl-loop for one in (with-demoted-errors "Highlights not read: %S"
+                           (documents-highlight--list))
+              collect (list :page (plist-get one :page) :rects (plist-get one :rects)
+                            :highlight one)))
+   (cl-loop for link in (documents-backlink--links)
+            for areas = (plist-get link :areas)
+            for page = (if areas (car (car areas)) (plist-get link :page))
+            collect (list :page page
+                          :rects (cl-loop for (p rect) in areas when (= p page) collect rect)
+                          :backlink link))
+   (cl-loop for (page rect) in documents-backlink--pending
+            collect (list :page page :rects (list rect) :pending (list page rect)))))
+
+(defun documents-backlink--name (one)
+  "ONE candidate as a line to choose it by."
+  (let ((link (plist-get one :backlink))
+        (highlight (plist-get one :highlight)))
+    (format "p.%d  %s" (plist-get one :page)
+            (cond (highlight (format "高亮  %s" (string-replace "\n" " " (plist-get highlight :contents))))
+                  (link (format "反向 ← %s  %s" (file-name-base (plist-get link :note))
+                                (plist-get link :text)))
+                  (t (format "反向（未贴进笔记）  %s"
+                             (or (documents-backlink--quote (list (plist-get one :pending))) "")))))))
+
+(defun documents-backlink--candidate (all)
+  "The one meant: at the selection or caret, else by label, else from a list."
+  (setq documents-backlink--links 'unread)
+  (documents--paint-marks)
+  (let* ((every (or (documents-backlink--candidates) (user-error "No highlight or backlink")))
+         (at (and (not all) (fboundp 'documents-highlight--selection)
+                  (cl-loop for (page _ rects) in (documents-highlight--selection)
+                           append (documents-highlight--touching every page rects))))
+         (at (or at
+                 (and (not all) (bound-and-true-p documents-caret--pos)
+                      (fboundp 'documents-highlight--touching)
+                      (pcase-let ((`(,x ,y) (documents-caret--center documents-caret--pos)))
+                        (documents-highlight--touching
+                         every (car documents-caret--pos) (list (list x y (+ x 0.1) (+ y 0.1))))))))
+         (seen (or at (and (not all) (featurep 'documents-flash)
+                           (ignore-errors
+                             (let ((spans (documents-flash--spans)))
+                               (cl-remove-if-not
+                                (lambda (one)
+                                  (and (plist-get one :rects)
+                                       (documents-flash--visible (plist-get one :page)
+                                                                 (car (plist-get one :rects)) spans)))
+                                every)))))))
+    (cond
+     ((and seen (not (cdr seen))) (car seen))
+     ((and seen (featurep 'documents-flash) (cl-every (lambda (one) (plist-get one :rects)) seen))
+      (documents-flash--read "Delete: " seen))
+     (t (let* ((here (cl-remove-if-not (lambda (one) (= (plist-get one :page) documents--page)) every))
+               (choices (cl-loop for one in (or seen (and (not all) here) every)
+                                 for n from 1
+                                 collect (cons (format "%s  #%d" (documents-backlink--name one) n) one))))
+          (cdr (assoc (completing-read "Delete: " choices nil t) choices)))))))
+
+(defun documents-backlink--delete-link (link)
+  "Ask, then delete LINK from its note: what was done, or nil."
+  (let ((buffer (find-file-noselect (plist-get link :note)))
+        (done nil))
+    (save-window-excursion
+      ;; Show what is about to go.
+      (switch-to-buffer-other-window buffer)
+      (widen)
+      (goto-char (plist-get link :pos))
+      (pcase-let* ((`(,line ,quote) (documents-backlink--bounds (point)))
+                   (clean (not (buffer-modified-p)))
+                   (choice (car (read-multiple-choice
+                                 (format "删除 %s 里的这条反链？" (buffer-name))
+                                 (append '((?l "只删链接"))
+                                         (and quote '((?q "连引文一起删")))
+                                         '((?n "取消"))))))
+                   (bounds (pcase choice (?l line) (?q quote))))
+        (when bounds
+          (delete-region (car bounds) (cdr bounds))
+          ;; Saved only if nothing else was waiting to be.
+          (when clean (save-buffer))
+          (setq done (if clean "已删除并保存" "已删除；笔记还有别的改动，请自己保存")))))
+    done))
+
+(defun documents-backlink-delete (&optional all)
+  "Delete a highlight or a backlink, after asking; with ALL, choose from every one."
+  (interactive "P" documents-mode)
+  (when-let* ((one (documents-backlink--candidate all)))
+    (let* ((highlight (plist-get one :highlight))
+           (link (plist-get one :backlink))
+           (done
+            (cond
+             (link (documents-backlink--delete-link link))
+             ((y-or-n-p (format "删除%s「%s」？"
+                                (if highlight "写进 PDF 的高亮" "临时高亮")
+                                (truncate-string-to-width (documents-backlink--name one) 60 nil nil t)))
+              (if highlight
+                  (documents-highlight--write
+                   "delete" :targets (vector (list :page (plist-get highlight :page)
+                                                   :id (plist-get highlight :id))))
+                (setq documents-backlink--pending
+                      (remove (plist-get one :pending) documents-backlink--pending)))
+              "已删除"))))
+      (when done
+        (setq documents-backlink--current nil)
+        (documents-backlink--done)
+        (documents-backlink-refresh))
+      (message "%s" (or done "已取消")))))
+
+;;;; The list
+
+(defun documents-backlink--quote (areas)
+  "The page's text under the first page of AREAS, or nil."
+  (let* ((page (car (car areas)))
+         (rects (cl-loop for (p rect) in areas when (= p page) collect rect)))
+    (pcase-let ((`(,x0 ,y0 ,_ ,y1) (car rects))
+                (`(,_ ,v0 ,u1 ,v1) (car (last rects))))
+      (ignore-errors
+        (plist-get (documents-query (list 'select page (+ x0 0.05) (/ (+ y0 y1) 2.0)
+                                          (- u1 0.05) (/ (+ v0 v1) 2.0)))
+                   :text)))))
+
+(defun documents-backlink--entry (page y tag text areas)
+  "A line of the list: PAGE, TAG and TEXT, going Y down, colouring AREAS."
+  (list :page page :y y :areas areas
+        :name (format "p.%-4d %s  %s" page tag
+                      (truncate-string-to-width
+                       (string-trim (replace-regexp-in-string "[ \t\n]+" " " (or text "")))
+                       70 nil nil t))))
+
+(defun documents-backlink--entries ()
+  "The PDF's own highlights and the backlinks, in reading order."
+  (sort
+   (append
+    ;; documents-highlight.el's, when it is loaded and can read the file.
+    (when (fboundp 'documents-highlight--list)
+      (cl-loop for one in (with-demoted-errors "Highlights not read: %S"
+                            (documents-highlight--list))
+               collect (documents-backlink--entry
+                        (plist-get one :page) (nth 1 (car (plist-get one :rects)))
+                        "高亮" (plist-get one :contents) nil)))
+    (cl-loop for areas in (documents-backlink--passages)
+             for (page rect) = (car areas)
+             for key = (documents-backlink--key (car areas))
+             for link = (cl-find-if (lambda (l)
+                                      (and (plist-get l :areas)
+                                           (equal key (documents-backlink--key (car (plist-get l :areas))))))
+                                    (documents-backlink--links))
+             collect (documents-backlink--entry
+                      page (nth 1 rect)
+                      (if link
+                          (format "反向 ← %s" (file-name-base (plist-get link :note)))
+                        "反向（未贴进笔记）")
+                      (or (documents-backlink--quote areas) (plist-get link :text))
+                      areas)))
+   (lambda (a b)
+     (if (= (plist-get a :page) (plist-get b :page))
+         (< (plist-get a :y) (plist-get b :y))
+       (< (plist-get a :page) (plist-get b :page))))))
+
+(defun documents-backlink-list ()
+  "Choose a highlight or a backlinked passage, and go to it."
+  (interactive nil documents-mode)
+  (setq documents-backlink--links 'unread)
+  (let* ((choices (cl-loop for entry in (or (documents-backlink--entries)
+                                            (user-error "No highlight or backlink"))
+                           for n from 1
+                           collect (cons (format "%s  #%d" (plist-get entry :name) n) entry)))
+         ;; Keep the reading order.
+         (table (lambda (string predicate action)
+                  (if (eq action 'metadata)
+                      '(metadata (display-sort-function . identity)
+                                 (cycle-sort-function . identity))
+                    (complete-with-action action choices string predicate))))
+         (entry (cdr (assoc (completing-read "Highlight: " table nil t) choices))))
+    (setq documents-backlink--current (plist-get entry :areas))
+    (documents--paint-marks)
+    (documents-goto-page (plist-get entry :page) (plist-get entry :y) t)))
+
+;;;; From a note
+
+(defun documents-backlink--follow (dest)
+  "Open DEST and mark its passage, if it is a link with one.  For
+`romacs-markdown-follow-link-functions'."
+  (pcase (documents-backlink--parse dest)
+    (`(,path ,_ ,(and areas (pred consp)))
+     (let ((file (documents-backlink--file path default-directory)))
+       (when (file-exists-p file)
+         (pop-to-buffer (find-file-noselect file) '((display-buffer-reuse-window
+                                                     display-buffer-use-some-window)
+                                                    (inhibit-same-window . t)))
+         (documents-mark areas)
+         t)))))
+
+;;;; Keys and hooks
+
+(keymap-set documents-mode-map "a y" #'documents-backlink-copy)
+(keymap-set documents-mode-map "a Y" #'documents-backlink-send)
+(keymap-set documents-mode-map "a o" #'documents-backlink-open)
+(keymap-set documents-mode-map "a l" #'documents-backlink-list)
+;; documents-highlight.el takes `a l' and `a d'; these do both kinds.
+(keymap-set documents-mode-map "a d" #'documents-backlink-delete)
+(with-eval-after-load 'documents-highlight
+  (keymap-set documents-mode-map "a l" #'documents-backlink-list)
+  (keymap-set documents-mode-map "a d" #'documents-backlink-delete))
+(keymap-set documents-mode-map "a r" #'documents-backlink-refresh)
+
+(advice-add 'documents--paint-marks :around #'documents-backlink--paint)
+(advice-add 'documents-quit-or-cancel :before #'documents-backlink--unmark)
+(add-hook 'after-save-hook #'documents-backlink--saved)
+(add-hook 'romacs-markdown-follow-link-functions #'documents-backlink--follow)
+
+(provide 'documents-backlink)
+;;; documents-backlink.el ends here
